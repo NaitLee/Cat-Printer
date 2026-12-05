@@ -15,6 +15,7 @@ class Model():
     paper_width: int = 384
     is_new_kind: bool = False
     problem_feeding: bool = False
+    is_v5x: bool = False
 
 def isValidModel(name):
     return name and any(name.startswith(model) for model in Models)
@@ -45,7 +46,7 @@ class ModelRegistry(dict):
 
 Models = ModelRegistry()
 # all known supported models
-for name in '_ZZ00 GB01 GB02 GB03 GT01 MX05 MX06 MX08 MX09 MX10 MX11 PD01 YT01 SC03h MXTP'.split(' '):
+for name in '_ZZ00 GB01 GB02 GB03 GT01 MX05 MX06 MX08 MX09 MX10 MX11 PD01 YT01 SC03h MXTP INSTAPRINT INSTANTPRINTPLUS MXW01 MXW-W5'.split(' '):
     Models[name] = Model()
 
 # that can receive compressed data
@@ -56,3 +57,7 @@ for name in 'GB03'.split(' '):
 # TODO fix that piece of code
 for name in 'MX05 MX06 MX08 MX09 MX10'.split(' '):
     Models[name].problem_feeding = True
+
+# V5X / MXW01 protocol variant (0x22 0x21 framing + AE03 raster data)
+for name in 'INSTAPRINT INSTANTPRINTPLUS MXW01 MXW-W5'.split(' '):
+    Models[name].is_v5x = True

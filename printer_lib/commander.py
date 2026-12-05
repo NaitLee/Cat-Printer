@@ -157,6 +157,33 @@ class Commander(metaclass=ABCMeta):
         'TODO. Print `bitmap_data`, compress if worthy so'
         self.draw_bitmap(bitmap_data)
 
+    def make_v5x_command(self, command_bit: int, payload: bytes) -> bytes:
+        'Make 0x22 0x21 framed command for V5X / MXW01 / INSTAPRINT printers'
+        payload_len = int_to_bytes(len(payload), length=2)
+        return (
+            bytes([0x22, 0x21, command_bit, 0x00]) +
+            payload_len +
+            bytes(payload) +
+            bytes([crc8(payload), 0xff])
+        )
+
+    def v5x_set_density(self, density: int) -> bytes:
+        'Build V5X thermal density command (0xA2)'
+        density = max(1, min(100, int(density)))
+        return self.make_v5x_command(0xa2, bytes([density]))
+
+    def v5x_start_print(self, height: int, mode: int = 0x00) -> bytes:
+        'Build V5X print start command (0xA9) for 384px-wide (48-byte) raster'
+        return (
+            bytes([0x22, 0x21, 0xa9, 0x00, 0x04, 0x00]) +
+            int_to_bytes(height, length=2) +
+            bytes([0x30, mode, 0x00, 0x00])
+        )
+
+    def v5x_end_print(self) -> bytes:
+        'Build V5X end-of-data command (0xAD)'
+        return bytes([0x22, 0x21, 0xad, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00])
+
     @abstractmethod
     def send(self, data):
         'Send data to device, or whatever'

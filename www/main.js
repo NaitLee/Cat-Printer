@@ -786,8 +786,19 @@ class Main {
         });
 
         this.conf('#device-options', 'change', 'printer', 
-            (value) =>
-                callApi('/connect', { device: value }).then(() => this.connected = true)
+            (value) => {
+                this.connected = false;
+                if (!value) return;
+                return callApi('/connect', { device: value }).then(
+                    () => this.connected = true,
+                    (err) => {
+                        this.connected = false;
+                        if (this.deviceOptions.options[0] && this.deviceOptions.options[0].value === '')
+                            this.deviceOptions.selectedIndex = 0;
+                        return Promise.reject(err);
+                    }
+                );
+            }
         );
         this.conf('[name="algo"]'  , 'change', 'mono_algorithm',
             (value) => this.settings['text_mode'] = (value === 'algo-direct')
@@ -978,13 +989,24 @@ class Main {
         }
         Notice.note('found-0-available-devices', [devices.length]);
         hint('#insert-picture');
+        if (devices.length > 1) {
+            const placeholder = document.createElement('option');
+            placeholder.value = '';
+            placeholder.disabled = true;
+            placeholder.selected = true;
+            placeholder.innerText = '--';
+            this.deviceOptions.appendChild(placeholder);
+        }
         for (const device of devices) {
             const option = document.createElement('option');
             option.value = `${device.name},${device.address}`;
             option.innerText = `${device.name}-${device.address.slice(3, 5)}${device.address.slice(0, 2)}`;
             this.deviceOptions.appendChild(option);
         }
-        Ev.dispatch('#device-options', 'change');
+        if (devices.length === 1)
+            Ev.dispatch('#device-options', 'change');
+        else
+            Notice.note('multiple-devices-found-please-specify-one');
         return devices.length;
     }
     async print() {

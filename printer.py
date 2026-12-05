@@ -275,7 +275,7 @@ class PrinterDriver(Commander):
 
     scan_time: float = 4.0
 
-    connection_timeout : float = 5.0
+    connection_timeout : float = 10.0
 
     font_family: str = 'font'
 
@@ -294,6 +294,7 @@ class PrinterDriver(Commander):
 
     tx_characteristic = '0000ae01-0000-1000-8000-00805f9b34fb'
     rx_characteristic = '0000ae02-0000-1000-8000-00805f9b34fb'
+    data_characteristic = '0000ae03-0000-1000-8000-00805f9b34fb'
 
     dry_run: bool = False
     'Test print process only, will not waste paper'
@@ -311,6 +312,10 @@ class PrinterDriver(Commander):
     _paused: bool = False
 
     _pending_data: io.BytesIO = None
+
+    _v5x_a9_status: int = None
+
+    _v5x_done: bool = False
 
     def __init__(self):
         self._loop = asyncio.get_event_loop_policy().new_event_loop()
@@ -334,29 +339,46 @@ class PrinterDriver(Commander):
         if self.fake:
             return
         if (self.device is not None and address is not None and
-            (self.device.address.lower() == address.lower())):
+            (self.device.address.lower() == address.lower()) and
+            self.device.is_connected):
             return
-        try:
-            if self.device is not None and self.device.is_connected:
-                self.loop(self.device.stop_notify(self.rx_characteristic))
-                self.loop(self.device.disconnect())
-        except:     # pylint: disable=bare-except
-            pass
-        finally:
-            self.device = None
+        if self.device is not None:
+            try:
+                if self.device.is_connected:
+                    try:
+                        self.loop(self.device.stop_notify(self.rx_characteristic))
+                    except:     # pylint: disable=bare-except
+                        pass
+                    self.loop(self.device.disconnect())
+            except:     # pylint: disable=bare-except
+                pass
+            finally:
+                self.device = None
         if name is None and address is None:
             return
         self.model = Models.get(name, Models['_ZZ00'])
-        self.device = BleakClient(address)
+        client = BleakClient(address, timeout=self.connection_timeout)
         def notify(_char, data):
             if data == self.data_flow_pause:
                 self._paused = True
             elif data == self.data_flow_resume:
                 self._paused = False
-        self.loop(
-            self.device.connect(timeout=self.connection_timeout),
-            self.device.start_notify(self.rx_characteristic, notify)
-        )
+            elif len(data) >= 4 and data[0:2] == b'\x22\x21':
+                if data[2] == 0xa9:
+                    self._v5x_a9_status = data[-2]
+                elif data[2] == 0xaa:
+                    self._v5x_done = True
+        try:
+            self.loop(client.connect(timeout=self.connection_timeout))
+            self.loop(client.start_notify(self.rx_characteristic, notify))
+            self.device = client
+        except:
+            try:
+                if client.is_connected:
+                    self.loop(client.disconnect())
+            except:     # pylint: disable=bare-except
+                pass
+            raise
 
     def scan(self, identifier: str=None, *, use_result=False, everything=False):
         ''' Scan for supported devices, optionally filter with `identifier`,
@@ -405,6 +427,8 @@ class PrinterDriver(Commander):
             If no devices were connected, scan & connect to one first.
         '''
         self._pending_data = io.BytesIO()
+        if self.device is not None and not self.device.is_connected:
+            self.connect(None)
         if self.device is None:
             self.scan(identifier, use_result=True)
         if self.device is None and not self.fake:
@@ -472,7 +496,65 @@ class PrinterDriver(Commander):
         self.get_device_state()
         self.flush()
 
+    def _print_bitmap_v5x(self, data: PrinterData):
+        'Print bitmap using the V5X / MXW01 (0x22 0x21 + AE03) protocol'
+        paper_width = self.model.paper_width
+        if data.height <= 0:
+            return
+        flip(data.data, data.width, data.height, self.flip_h, self.flip_v, overwrite=True)
+        if self.dump:
+            with open('dump.pbm', 'wb') as dump_pbm:
+                dump_pbm.write(next(data.to_pbm(merge_pages=True)))
+        if self.fake:
+            return
+        density = 93
+        if self.energy is not None:
+            density = max(50, min(100, 83 + round((self.energy / 0x4000) * 10)))
+        self._v5x_a9_status = None
+        self._v5x_done = False
+        self.loop(
+            self.device.write_gatt_char(
+                self.tx_characteristic, self.v5x_set_density(density), response=False
+            ),
+            asyncio.sleep(0.05),
+            self.device.write_gatt_char(
+                self.tx_characteristic, self.v5x_start_print(data.height), response=False
+            )
+        )
+        for _ in range(100):
+            if self._v5x_a9_status is not None:
+                break
+            self.loop(asyncio.sleep(0.05))
+        if self._v5x_a9_status is not None and self._v5x_a9_status != 0:
+            raise BleakError(f'Printer rejected print request (status=0x{self._v5x_a9_status:02x})')
+        raster = bytearray()
+        for chunk in data.read(paper_width // 8):
+            if self.dry_run:
+                raster.extend(b'\x00' * len(chunk))
+            else:
+                raster.extend(map(reverse_bits, chunk))
+        chunk_size = 240
+        for offset in range(0, len(raster), chunk_size):
+            self.loop(
+                self.device.write_gatt_char(
+                    self.data_characteristic, bytes(raster[offset:offset + chunk_size]), response=False
+                ),
+                asyncio.sleep(0.03)
+            )
+        self.loop(
+            self.device.write_gatt_char(
+                self.tx_characteristic, self.v5x_end_print(), response=False
+            )
+        )
+        for _ in range(100):
+            if self._v5x_done:
+                break
+            self.loop(asyncio.sleep(0.05))
+
     def _print_bitmap(self, data: PrinterData):
+        if self.model.is_v5x:
+            self._print_bitmap_v5x(data)
+            return
         paper_width = self.model.paper_width
         flip(data.data, data.width, data.height, self.flip_h, self.flip_v, overwrite=True)
         self._prepare()

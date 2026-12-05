@@ -245,6 +245,7 @@ class PrinterServerHandler(BaseHTTPRequestHandler):
             name, address = data['device'].split(',')
             self.printer.connect(name, address)
             self.api_success()
+            return
         if api == 'exit':
             self.api_success()
             self.exit()
