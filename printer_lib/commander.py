@@ -75,6 +75,23 @@ class Commander(metaclass=ABCMeta):
     data_flow_pause = b'\x51\x78\xae\x01\x01\x00\x10\x70\xff'
     data_flow_resume = b'\x51\x78\xae\x01\x01\x00\x00\x00\xff'
 
+    v5x_flow_pause_markers = (
+        b'\xaa\x01',
+        data_flow_pause,
+        b'\x22\x21\xa8\x00\x01\x00\x20\xe0\xff',
+        b'\x22\x21\xae\x01\x01\x00\x10\x70\xff',
+        b'\x22\x21\xae\x00\x01\x00\x00\x00',
+        b'\x22\x21\xae\x00\x01\x00\x00\x00\xff',
+    )
+    v5x_flow_resume_markers = (
+        b'\xaa\x00',
+        data_flow_resume,
+        b'\x22\x21\xa8\x00\x01\x00\x30\x90\xff',
+        b'\x22\x21\xae\x01\x01\x00\x00\x00\xff',
+        b'\x22\x21\xae\x00\x01\x00\x10\x00',
+        b'\x22\x21\xae\x00\x01\x00\x10\x00\xff',
+    )
+
     def make_command(self, command_bit, payload: bytearray, *,
                      prefix=bytearray(), suffix=bytearray()):
         'Make bytes that to be used to control printer'
@@ -166,6 +183,18 @@ class Commander(metaclass=ABCMeta):
             bytes(payload) +
             bytes([crc8(payload), 0xff])
         )
+
+    def v5x_query_version(self) -> bytes:
+        'Build V5X firmware version query command (0xB1)'
+        return self.make_v5x_command(0xb1, b'\x00')
+
+    def v5x_feed_paper(self) -> bytes:
+        'Build V5X paper feed command (0xA3, payload 0x05 0x00)'
+        return self.make_v5x_command(0xa3, b'\x05\x00')
+
+    def v5x_retract_paper(self) -> bytes:
+        'Build V5X paper retract command (0xA4, payload 0x05 0x00)'
+        return self.make_v5x_command(0xa4, b'\x05\x00')
 
     def v5x_set_density(self, density: int) -> bytes:
         'Build V5X thermal density command (0xA2)'

@@ -119,6 +119,7 @@ class PrinterServerHandler(BaseHTTPRequestHandler):
             if action == 'every.js':
                 self.send_response(200)
                 self.send_header('Content-Type', mime(path))
+                self.send_header('Cache-Control', 'no-store')
                 self.end_headers()
                 for data in concat_files(*(self.all_script), prefix_format='\n// {0}\n'):
                     self.wfile.write(data)
@@ -151,6 +152,7 @@ class PrinterServerHandler(BaseHTTPRequestHandler):
             self.wfile.write(b'{}')
         else:
             self.wfile.write(json.dumps(body_json).encode('utf-8'))
+        self.wfile.flush()
 
     def api_fail(self, error_json):
         'Called when an API call is failed'
@@ -244,11 +246,31 @@ class PrinterServerHandler(BaseHTTPRequestHandler):
         if api == 'connect':
             name, address = data['device'].split(',')
             self.printer.connect(name, address)
+            self.api_success({
+                'firmware': self.printer._v5x_firmware,
+                'head': self.printer._v5x_head_type
+            })
+            return
+        if api == 'feed':
+            self.update_printer()
+            pixels = int(data.get('pixels', 128))
+            self.printer.feed_paper(pixels)
+            self.api_success()
+            return
+        if api == 'retract':
+            self.update_printer()
+            pixels = int(data.get('pixels', 128))
+            self.printer.retract_paper(pixels)
             self.api_success()
             return
         if api == 'exit':
             self.api_success()
             self.exit()
+            return
+        self.api_fail({
+            'name': 'UnknownAPI',
+            'details': f'Unknown API endpoint: {api}'
+        })
 
     def exit(self):
         'Stop correctly & cleanly'
@@ -272,28 +294,33 @@ class PrinterServerHandler(BaseHTTPRequestHandler):
             self.handle_api()
             return
         except BleakDBusError as e:
+            print(f'[{self.path}] BleakDBusError: {e.dbus_error} {e.dbus_error_details}', file=sys.stderr, flush=True)
             # TODO: better error reporting
             self.api_fail({
                 'name': e.dbus_error,
                 'details': e.dbus_error_details
             })
         except BleakError as e:
+            print(f'[{self.path}] BleakError: {e}', file=sys.stderr, flush=True)
             self.api_fail({
                 'name': 'BleakError',
                 'details': str(e)
             })
         except EOFError as e:
+            print(f'[{self.path}] EOFError', file=sys.stderr, flush=True)
             # mostly, device disconnected but not by this program
             self.api_fail({
                 'name': 'EOFError',
                 'details': ''
             })
         except RuntimeError as e:
+            print(f'[{self.path}] RuntimeError: {e}', file=sys.stderr, flush=True)
             self.api_fail({
                 'name': 'RuntimeError',
                 'details': str(e)
             })
         except PrinterError as e:
+            print(f'[{self.path}] PrinterError: {e.message_localized}', file=sys.stderr, flush=True)
             self.api_fail({
                 'name': e.message,
                 'details': e.message_localized
@@ -311,6 +338,7 @@ class PrinterServer(HTTPServer):
         avoiding confliction, and stop cleanly
     '''
 
+    allow_reuse_address = (os.name != 'nt')
     handler_class = None
     handler: PrinterServerHandler = None
 

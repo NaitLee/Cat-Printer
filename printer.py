@@ -131,6 +131,15 @@ def flip(buffer, width, height, horizontally=False, vertically=True, *, overwrit
     return result_1
 
 
+_POPCOUNT = bytes(bin(i).count('1') for i in range(256))
+_V5X_DOT_DENSITIES = (88, 90, 93, 95, 98)
+_V5X_THERMAL_LIMITS = (
+    (70, (22, 5, 3, 3)),
+    (65, (36, 9, 5, 5)),
+    (60, (48, 15, 15, 10)),
+)
+
+
 # Classes
 
 class PrinterError(Exception):
@@ -315,10 +324,101 @@ class PrinterDriver(Commander):
 
     _v5x_a9_status: int = None
 
+    _v5x_aa_status: int = None
+
     _v5x_done: bool = False
+
+    _v5x_end_sent: bool = False
+
+    _v5x_firmware: str = None
+
+    _v5x_head_type: str = None
+
+    _v5x_status: dict = None
 
     def __init__(self):
         self._loop = asyncio.get_event_loop_policy().new_event_loop()
+        self._pending_data = io.BytesIO()
+
+    def _reset_v5x_state(self):
+        self._paused = False
+        self._v5x_a9_status = None
+        self._v5x_aa_status = None
+        self._v5x_done = False
+        self._v5x_end_sent = False
+        self._v5x_firmware = None
+        self._v5x_head_type = None
+        self._v5x_status = None
+
+    def _dump_traffic(self, data: bytes):
+        if self.dump:
+            if self._traffic_dump is None:
+                self._traffic_dump = open('traffic.dump', 'wb')
+            self._traffic_dump.write(data)
+
+    def _send_v5x(self, data: bytes):
+        'Write a V5X control frame to tx_characteristic'
+        self._dump_traffic(data)
+        if self.fake:
+            return
+        self.loop(
+            self.device.write_gatt_char(self.tx_characteristic, data, response=False)
+        )
+
+    def _handle_notification(self, data: bytes):
+        'Parse BLE notifications on 0000ae02 for legacy flow control and V5X telemetry/markers'
+        raw_data = bytes(data)
+        if raw_data in self.v5x_flow_pause_markers:
+            self._paused = True
+            return
+        if raw_data in self.v5x_flow_resume_markers:
+            self._paused = False
+            return
+        if len(raw_data) >= 6 and raw_data[0:2] == b'\x22\x21':
+            opcode = raw_data[2]
+            flags = raw_data[3]
+            payload_len = int.from_bytes(raw_data[4:6], 'little')
+            payload = raw_data[6:min(len(raw_data), 6 + payload_len)]
+            if opcode == 0xa8 and len(payload) >= 1:
+                if payload[0] == 0x20:
+                    self._paused = True
+                elif payload[0] == 0x30:
+                    self._paused = False
+            elif opcode == 0xae and len(payload) >= 1:
+                if flags == 0x01:
+                    if payload[0] == 0x10:
+                        self._paused = True
+                    elif payload[0] == 0x00:
+                        self._paused = False
+                elif flags == 0x00:
+                    if payload[0] == 0x00:
+                        self._paused = True
+                    elif payload[0] == 0x10:
+                        self._paused = False
+            elif opcode == 0xb1:
+                version = payload.split(b'\x00', 1)[0].decode('ascii', errors='replace').strip()
+                self._v5x_firmware = version
+                if version.endswith('2'):
+                    self._v5x_head_type = 'gaoya'
+                elif version.endswith('1'):
+                    self._v5x_head_type = 'diya'
+                else:
+                    self._v5x_head_type = None
+            elif opcode == 0xa1 and len(payload) >= 8:
+                self._v5x_status = {
+                    'task_state': payload[0],
+                    'battery': payload[3],
+                    'temperature': payload[4],
+                    'error_group': payload[6],
+                    'error_code': payload[7],
+                }
+                if self._v5x_end_sent and payload[0] == 0:
+                    self._v5x_done = True
+            elif opcode == 0xa9 and len(payload) >= 1:
+                self._v5x_a9_status = payload[0]
+            elif opcode == 0xaa:
+                self._v5x_aa_status = payload[0] if len(payload) >= 1 else 0x00
+                self._v5x_done = True
 
     def loop(self, *futures):
         ''' Run coroutines in order in current event loop until complete,
@@ -355,24 +455,28 @@ class PrinterDriver(Commander):
             finally:
                 self.device = None
         if name is None and address is None:
+            self._reset_v5x_state()
             return
+        self._reset_v5x_state()
         self.model = Models.get(name, Models['_ZZ00'])
         client = BleakClient(address, timeout=self.connection_timeout)
         def notify(_char, data):
-            if data == self.data_flow_pause:
-                self._paused = True
-            elif data == self.data_flow_resume:
-                self._paused = False
-            elif len(data) >= 4 and data[0:2] == b'\x22\x21':
-                if data[2] == 0xa9:
-                    self._v5x_a9_status = data[-2]
-                elif data[2] == 0xaa:
-                    self._v5x_done = True
+            self._handle_notification(data)
         try:
             self.loop(client.connect(timeout=self.connection_timeout))
             self.loop(client.start_notify(self.rx_characteristic, notify))
             self.device = client
+            if self.model.is_v5x:
+                self._send_v5x(self.v5x_query_version())
+                for _ in range(30):
+                    if self._v5x_firmware is not None:
+                        break
+                    self.loop(asyncio.sleep(0.05))
+                if self._v5x_firmware:
+                    head_suffix = f' ({self._v5x_head_type})' if self._v5x_head_type else ''
+                    info(f'V5X firmware: {self._v5x_firmware}{head_suffix}')
         except:
+            self.device = None
             try:
                 if client.is_connected:
                     self.loop(client.disconnect())
@@ -420,6 +524,38 @@ class PrinterDriver(Commander):
             self.connect(devices[0].name, devices[0].address)
         return devices
 
+    def _ensure_connected(self, identifier: str = None):
+        if self.device is not None and not self.device.is_connected:
+            self.connect(None)
+        if self.device is None:
+            self.scan(identifier, use_result=True)
+        if self.device is None and not self.fake:
+            error('no-available-devices-found', exception=PrinterError)
+
+    def feed_paper(self, pixels: int = 128, *, flush: bool = True, identifier: str = None):
+        'Feed paper, using V5X 0xA3 (05 00) or legacy 0xA1 command'
+        self._ensure_connected(identifier)
+        if self.model is not None and self.model.is_v5x:
+            self._send_v5x(self.v5x_feed_paper())
+            if not self.fake:
+                self.loop(asyncio.sleep(0.05))
+            return
+        super().feed_paper(pixels)
+        if flush and not self.fake:
+            self.flush()
+
+    def retract_paper(self, pixels: int = 128, *, flush: bool = True, identifier: str = None):
+        'Retract paper, using V5X 0xA4 (05 00) or legacy 0xA0 command'
+        self._ensure_connected(identifier)
+        if self.model is not None and self.model.is_v5x:
+            self._send_v5x(self.v5x_retract_paper())
+            if not self.fake:
+                self.loop(asyncio.sleep(0.05))
+            return
+        super().retract_paper(pixels)
+        if flush and not self.fake:
+            self.flush()
+
     def print(self, file: io.BufferedIOBase, *, mode='default',
               identifier: str=None):
         ''' Print data of `file`.
@@ -427,12 +563,7 @@ class PrinterDriver(Commander):
             If no devices were connected, scan & connect to one first.
         '''
         self._pending_data = io.BytesIO()
-        if self.device is not None and not self.device.is_connected:
-            self.connect(None)
-        if self.device is None:
-            self.scan(identifier, use_result=True)
-        if self.device is None and not self.fake:
-            error('no-available-devices-found', exception=PrinterError)
+        self._ensure_connected(identifier)
         if mode in ('pbm', 'default'):
             printer_data = PrinterData(self.model.paper_width, file)
             self._print_bitmap(printer_data)
@@ -443,6 +574,8 @@ class PrinterDriver(Commander):
 
     def flush(self):
         'Send pending data instantly, but will block if paused'
+        if self.fake or self._pending_data is None:
+            return
         self._pending_data.seek(0)
         while chunk := self._pending_data.read(self.mtu):
             while self._paused:
@@ -459,10 +592,7 @@ class PrinterDriver(Commander):
             You can manually `flush` to send data instantly,
             and should do `flush` at the end of printing.
         '''
-        if self.dump:
-            if self._traffic_dump is None:
-                self._traffic_dump = open('traffic.dump', 'wb')
-            self._traffic_dump.write(data)
+        self._dump_traffic(data)
         if self.fake:
             return
         self._pending_data.write(data)
@@ -492,9 +622,37 @@ class PrinterDriver(Commander):
             for _ in range(128):
                 self.draw_bitmap(bytes(self.model.paper_width // 8))
         else:
-            self.feed_paper(128)
+            self.feed_paper(128, flush=False)
         self.get_device_state()
         self.flush()
+
+    def _v5x_compute_density(self, coverage: float) -> int:
+        'Map energy to V5X 1-bit dot density and step down if head temp >= 60 C'
+        if self.energy is None:
+            density = 93
+        else:
+            clamped = max(0, min(0xffff, int(self.energy)))
+            idx = min(
+                len(_V5X_DOT_DENSITIES) - 1,
+                round((clamped / 0xffff) * (len(_V5X_DOT_DENSITIES) - 1))
+            )
+            density = _V5X_DOT_DENSITIES[idx]
+        if self._v5x_status is not None:
+            temp = self._v5x_status.get('temperature')
+            if temp is not None and temp >= 60:
+                if coverage <= 0.40:
+                    band = 0
+                elif coverage < 0.50:
+                    band = 1
+                elif coverage < 0.70:
+                    band = 2
+                else:
+                    band = 3
+                for min_temp, caps in _V5X_THERMAL_LIMITS:
+                    if temp >= min_temp:
+                        density = min(density, caps[band])
+                        break
+        return density
 
     def _print_bitmap_v5x(self, data: PrinterData):
         'Print bitmap using the V5X / MXW01 (0x22 0x21 + AE03) protocol'
@@ -505,51 +663,83 @@ class PrinterDriver(Commander):
         if self.dump:
             with open('dump.pbm', 'wb') as dump_pbm:
                 dump_pbm.write(next(data.to_pbm(merge_pages=True)))
-        if self.fake:
-            return
-        density = 93
-        if self.energy is not None:
-            density = max(50, min(100, 83 + round((self.energy / 0x4000) * 10)))
-        self._v5x_a9_status = None
-        self._v5x_done = False
-        self.loop(
-            self.device.write_gatt_char(
-                self.tx_characteristic, self.v5x_set_density(density), response=False
-            ),
-            asyncio.sleep(0.05),
-            self.device.write_gatt_char(
-                self.tx_characteristic, self.v5x_start_print(data.height), response=False
-            )
-        )
-        for _ in range(100):
-            if self._v5x_a9_status is not None:
-                break
-            self.loop(asyncio.sleep(0.05))
-        if self._v5x_a9_status is not None and self._v5x_a9_status != 0:
-            raise BleakError(f'Printer rejected print request (status=0x{self._v5x_a9_status:02x})')
+        row_bytes = paper_width // 8
         raster = bytearray()
-        for chunk in data.read(paper_width // 8):
+        black_pixels = 0
+        for chunk in data.read(row_bytes):
             if self.dry_run:
                 raster.extend(b'\x00' * len(chunk))
             else:
-                raster.extend(map(reverse_bits, chunk))
-        chunk_size = 240
+                reversed_chunk = bytes(map(reverse_bits, chunk))
+                raster.extend(reversed_chunk)
+                black_pixels += sum(_POPCOUNT[b] for b in reversed_chunk)
+        total_pixels = data.height * paper_width
+        coverage = (black_pixels / total_pixels) if total_pixels > 0 else 0.0
+        density = self._v5x_compute_density(coverage)
+        settle_delay = 0.20 if (self._v5x_head_type == 'gaoya' and coverage > 0.40) else 0.06
+        if self.fake:
+            if self.dump:
+                self._dump_traffic(self.v5x_set_density(density))
+                self._dump_traffic(self.v5x_start_print(data.height))
+                self._dump_traffic(bytes(raster))
+                self._dump_traffic(self.v5x_end_print())
+            return
+        self._paused = False
+        self._v5x_a9_status = None
+        self._v5x_aa_status = None
+        self._v5x_done = False
+        self._v5x_end_sent = False
+        self._send_v5x(self.v5x_set_density(density))
+        self.loop(asyncio.sleep(settle_delay))
+        max_a9_attempts = 10
+        start_cmd = self.v5x_start_print(data.height)
+        for attempt in range(max_a9_attempts):
+            self._v5x_a9_status = None
+            self._send_v5x(start_cmd)
+            for _ in range(100):
+                if self._v5x_a9_status is not None:
+                    break
+                self.loop(asyncio.sleep(0.05))
+            if self._v5x_a9_status == 0x01 and attempt + 1 < max_a9_attempts:
+                self.loop(asyncio.sleep(0.4))
+                continue
+            break
+        if self._v5x_a9_status is not None and self._v5x_a9_status != 0:
+            raise BleakError(f'Printer rejected print request (status=0x{self._v5x_a9_status:02x})')
+        chunk_size = row_bytes * 5
+        pause_elapsed = 0.0
+        max_pause_wait = 30.0
         for offset in range(0, len(raster), chunk_size):
+            while self._paused:
+                if self._v5x_done and self._v5x_aa_status not in (None, 0):
+                    break
+                if pause_elapsed >= max_pause_wait:
+                    raise BleakError('V5X print timed out waiting for flow-control resume')
+                self.loop(asyncio.sleep(0.05))
+                pause_elapsed += 0.05
+            pause_elapsed = 0.0
+            if self._v5x_done and self._v5x_aa_status not in (None, 0):
+                break
+            chunk = bytes(raster[offset:offset + chunk_size])
+            self._dump_traffic(chunk)
             self.loop(
                 self.device.write_gatt_char(
-                    self.data_characteristic, bytes(raster[offset:offset + chunk_size]), response=False
+                    self.data_characteristic, chunk, response=False
                 ),
                 asyncio.sleep(0.03)
             )
-        self.loop(
-            self.device.write_gatt_char(
-                self.tx_characteristic, self.v5x_end_print(), response=False
-            )
-        )
-        for _ in range(100):
-            if self._v5x_done:
-                break
-            self.loop(asyncio.sleep(0.05))
+        if not (self._v5x_done and self._v5x_aa_status not in (None, 0)):
+            self._v5x_end_sent = True
+            self._send_v5x(self.v5x_end_print())
+            wait_ticks = max(400, int(max(20.0, data.height * 0.05) / 0.05))
+            for _ in range(wait_ticks):
+                if self._v5x_done:
+                    break
+                self.loop(asyncio.sleep(0.05))
+        if self._v5x_aa_status is not None and self._v5x_aa_status != 0:
+            if self._v5x_aa_status == 0xfc:
+                raise BleakError('V5X print failed: malformed or incomplete bulk data (status=0xfc)')
+            raise BleakError(f'V5X print failed (status=0x{self._v5x_aa_status:02x})')
 
     def _print_bitmap(self, data: PrinterData):
         if self.model.is_v5x:
@@ -557,6 +747,18 @@ class PrinterDriver(Commander):
             return
         paper_width = self.model.paper_width
         flip(data.data, data.width, data.height, self.flip_h, self.flip_v, overwrite=True)
+        if self.model.is_v5x:
+            printer_data = PrinterData(paper_width)
+            try:
+                while line := text_io.readline():
+                    if '\x00' in line:
+                        error('input-is-not-text-file', exception=PrinterError)
+                    for data in self.text_canvas.puttext(line):
+                        printer_data.write(data)
+            except UnicodeDecodeError:
+                error('input-is-not-text-file', exception=PrinterError)
+            self._print_bitmap_v5x(printer_data)
+            return
         self._prepare()
         # TODO: consider compression on new devices
         for chunk in data.read(paper_width // 8):
@@ -620,6 +822,18 @@ class PrinterDriver(Commander):
             # ruler
             info('-------+' * (paper_width // average // 8) +
                     '-' * (paper_width // average % 8))
+        if self.model.is_v5x:
+            printer_data = PrinterData(paper_width)
+            try:
+                while line := text_io.readline():
+                    if '\x00' in line:
+                        error('input-is-not-text-file', exception=PrinterError)
+                    for data in self.text_canvas.puttext(line):
+                        printer_data.write(data)
+            except UnicodeDecodeError:
+                error('input-is-not-text-file', exception=PrinterError)
+            self._print_bitmap_v5x(printer_data)
+            return
         self._prepare()
         printer_data = PrinterData(paper_width)
         buffer = io.BytesIO()
@@ -699,6 +913,96 @@ def magick_image(stdin, image_width, dither):
             stdin=stdin, stdout=io.FileIO(write_fd, 'w'))
     return io.FileIO(read_fd, 'r')
 
+def _parse_pgm_p5(data: bytes):
+    'Parse a binary PGM (P5) buffer into (width, height, maxval, pixel_bytes)'
+    idx = 0
+    length = len(data)
+    tokens = []
+    while len(tokens) < 4:
+        while idx < length and data[idx] in b' \t\r\n':
+            idx += 1
+        if idx < length and data[idx:idx + 1] == b'#':
+            while idx < length and data[idx:idx + 1] != b'\n':
+                idx += 1
+            continue
+        start = idx
+        while idx < length and data[idx] not in b' \t\r\n#':
+            idx += 1
+        if start == idx:
+            break
+        tokens.append(data[start:idx].decode('ascii'))
+    if len(tokens) != 4 or tokens[0] != 'P5':
+        error('input-is-not-pbm-image', exception=PrinterError)
+    if idx < length and data[idx] in b' \t\r\n':
+        idx += 1
+    return int(tokens[1]), int(tokens[2]), int(tokens[3]), data[idx:]
+
+def atkinson_dither_grayscale(pixels, width: int, height: int) -> bytes:
+    'Dither 8-bit grayscale pixels (0=black..255=white) into P4 PBM bytes using Atkinson'
+    values = [float(p) for p in pixels]
+    row_bytes = (width + 7) // 8
+    out = bytearray(row_bytes * height)
+    for y in range(height):
+        row_offset = y * width
+        pbm_row_offset = y * row_bytes
+        for x in range(width):
+            idx = row_offset + x
+            old = values[idx]
+            new = 255.0 if old >= 128.0 else 0.0
+            err = (old - new) / 8.0
+            if new == 0.0:
+                out[pbm_row_offset + (x >> 3)] |= 0x80 >> (x & 7)
+            if x + 1 < width:
+                v = values[idx + 1] + err
+                values[idx + 1] = 0.0 if v < 0.0 else (255.0 if v > 255.0 else v)
+            if x + 2 < width:
+                v = values[idx + 2] + err
+                values[idx + 2] = 0.0 if v < 0.0 else (255.0 if v > 255.0 else v)
+            if y + 1 < height:
+                next_row = idx + width
+                if x - 1 >= 0:
+                    v = values[next_row - 1] + err
+                    values[next_row - 1] = 0.0 if v < 0.0 else (255.0 if v > 255.0 else v)
+                v = values[next_row] + err
+                values[next_row] = 0.0 if v < 0.0 else (255.0 if v > 255.0 else v)
+                if x + 1 < width:
+                    v = values[next_row + 1] + err
+                    values[next_row + 1] = 0.0 if v < 0.0 else (255.0 if v > 255.0 else v)
+            if y + 2 < height:
+                two_rows = idx + 2 * width
+                v = values[two_rows] + err
+                values[two_rows] = 0.0 if v < 0.0 else (255.0 if v > 255.0 else v)
+    return bytes(out)
+
+def pgm_to_atkinson_pbm(pgm_data: bytes) -> io.BytesIO:
+    'Convert binary P5 PGM bytes into a P4 PBM BytesIO stream using Atkinson dithering'
+    width, height, maxval, raw = _parse_pgm_p5(pgm_data)
+    if maxval != 255:
+        scale = 255.0 / maxval
+        pixels = [min(255, int(b * scale)) for b in raw[:width * height]]
+    else:
+        pixels = raw[:width * height]
+    pbm_body = atkinson_dither_grayscale(pixels, width, height)
+    return io.BytesIO(f'P4\n{width} {height}\n'.encode('ascii') + pbm_body)
+
+def magick_atkinson(stdin, image_width):
+    'Convert input image (or P5 PGM) to Atkinson-dithered P4 PBM io'
+    raw_in = stdin.read()
+    if stdin is not sys.stdin.buffer:
+        stdin.close()
+    if raw_in.startswith(b'P5'):
+        width, _, _, _ = _parse_pgm_p5(raw_in)
+        if width == image_width:
+            return pgm_to_atkinson_pbm(raw_in)
+    if _MagickExe is None:
+        fatal(i18n("imagemagick-not-found"), code=ExitCodes.MissingDependency)
+    proc = subprocess.run(
+        [_MagickExe, '-', '-fill', 'white', '-opaque', 'transparent',
+         '-resize', f'{image_width}x', '-colorspace', 'Gray', '-depth', '8', 'pgm:-'],
+        input=raw_in, capture_output=True, check=True
+    )
+    return pgm_to_atkinson_pbm(proc.stdout)
+
 class HelpFormatterI18n(argparse.HelpFormatter):
     'How dare the author of this thing hardcode strings and a colon?'
 
@@ -744,12 +1048,18 @@ def _main():
     # TODO: group some switches to dedicated help
     parser.add_argument('-h', '--help', action='store_true',
             help=i18n('show-this-help-message'))
-    parser.add_argument('file', default='-', metavar='File', type=str,
+    parser.add_argument('file', nargs='?', default='-', metavar='File', type=str,
             help=i18n('path-to-input-file-dash-for-stdin'))
     parser.add_argument('-s', '--scan', metavar='Time[,XY01[,MacAddress]]', default='4', type=str,
             help=i18n('scan-for-a-printer'))
-    parser.add_argument('-c', '--convert', metavar='text|image', type=str, default='',
+    parser.add_argument('--feed', nargs='?', const=128, type=int, default=None,
+            help=i18n('feed-paper'))
+    parser.add_argument('--retract', nargs='?', const=128, type=int, default=None,
+            help=i18n('retract-paper'))
+    parser.add_argument('-c', '--convert', metavar='text|image|atkinson', type=str, default='',
             help=i18n('convert-input-image-with-imagemagick'))
+    parser.add_argument('--dither', choices=('floyd', 'atkinson', 'none'), default=None,
+            help='Dithering algorithm (floyd, atkinson, none)')
     parser.add_argument('-p', '--image', metavar='flip|fliph|flipv', type=str, default='',
             help=i18n('image-printing-options'))
     parser.add_argument('-t', '--text', metavar='Size[,FontFamily][,pf2][,nowrap][,rtl]', type=str,
@@ -809,10 +1119,12 @@ def _main():
 
     info(i18n('cat-printer'))
 
-    if args.file == '-':
-        file = sys.stdin.buffer
-    else:
-        file = open(args.file, 'rb')
+    file = None
+    if args.feed is None and args.retract is None:
+        if args.file == '-':
+            file = sys.stdin.buffer
+        else:
+            file = open(args.file, 'rb')
 
     mode = 'pbm'
 
@@ -855,6 +1167,17 @@ def _main():
             info(i18n('connecting'))
             printer.connect(devices[choice].name, devices[choice].address)
 
+    if args.feed is not None or args.retract is not None:
+        try:
+            if args.feed is not None:
+                printer.feed_paper(args.feed)
+            if args.retract is not None:
+                printer.retract_paper(args.retract)
+            info(i18n('finished'))
+        finally:
+            printer.unload()
+        return
+
     # Prepare image / text
     if args.text:
         info(i18n('text-printing-mode'))
@@ -865,12 +1188,16 @@ def _main():
         else:
             printer.font_scale = font_size
             mode = 'text'
-    elif args.convert:
-        file = magick_image(file, printer.model.paper_width, (
-            'None'
-            if args.convert == 'text'
-            else 'FloydSteinberg')
-        )
+    elif args.convert or args.dither is not None:
+        if args.convert == 'atkinson' or args.dither == 'atkinson':
+            file = magick_atkinson(file, printer.model.paper_width)
+        else:
+            dither_name = (
+                'None'
+                if (args.convert == 'text' or args.dither == 'none')
+                else 'FloydSteinberg'
+            )
+            file = magick_image(file, printer.model.paper_width, dither_name)
 
     try:
         printer.print(file, mode=mode)

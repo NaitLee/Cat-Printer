@@ -61,6 +61,28 @@ export function monoSteinberg(mono: Uint8ClampedArray, w: i32, h: i32): Uint8Cla
     return mono;
 }
 
+export function monoAtkinson(mono: Uint8ClampedArray, w: i32, h: i32): Uint8ClampedArray {
+    let p: i32 = 0, m: i32, n: i32, e: i32;
+    for (let j: i32 = 0; j < h; ++j) {
+        for (let i: i32 = 0; i < w; ++i) {
+            m = mono[p];
+            n = m >= 0x80 ? 0xff : 0x00;
+            e = (m - n) / 8;
+            mono[p] = n;
+            if (i + 1 < w) mono[p + 1] += <u8>e;
+            if (i + 2 < w) mono[p + 2] += <u8>e;
+            if (j + 1 < h) {
+                if (i - 1 >= 0) mono[p + w - 1] += <u8>e;
+                mono[p + w] += <u8>e;
+                if (i + 1 < w) mono[p + w + 1] += <u8>e;
+            }
+            if (j + 2 < h) mono[p + 2 * w] += <u8>e;
+            ++p;
+        }
+    }
+    return mono;
+}
+
 export function monoHalftone(mono: Uint8ClampedArray, w: i32, h: i32): Uint8ClampedArray {
     const spot: i32 = 4;
     const spot_h: i32 = spot / 2 + 1;

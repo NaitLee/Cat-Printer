@@ -55,6 +55,27 @@ function monoSteinberg(mono, w, h) {
     }
     return mono;
 }
+function monoAtkinson(mono, w, h) {
+    let p = 0, m, n, e;
+    for(let j = 0; j < h; ++j){
+        for(let i = 0; i < w; ++i){
+            m = mono[p];
+            n = m >= 0x80 ? 0xff : 0x00;
+            e = (m - n) / 8;
+            mono[p] = n;
+            if (i + 1 < w) mono[p + 1] += e;
+            if (i + 2 < w) mono[p + 2] += e;
+            if (j + 1 < h) {
+                if (i - 1 >= 0) mono[p + w - 1] += e;
+                mono[p + w] += e;
+                if (i + 1 < w) mono[p + w + 1] += e;
+            }
+            if (j + 2 < h) mono[p + 2 * w] += e;
+            ++p;
+        }
+    }
+    return mono;
+}
 function monoHalftone(mono, w, h) {
     const spot = 4;
     const spot_h = 4 / 2 + 1;

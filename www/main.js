@@ -191,15 +191,19 @@ async function callApi(path, body, errorPreHandler) {
     }).then(async (response) => {
         if (response.ok) return response.json()
         else {
-            const response_clone = response.clone();
+            const response_for_handler = response.clone();
+            const response_for_report = response.clone();
             try {
-                if (errorPreHandler) return await errorPreHandler(response_clone);
+                if (errorPreHandler) return await errorPreHandler(response_for_handler);
                 else throw new Error('API Failure');
             } catch (error) {
-                ErrorHandler.report(
-                    error,
-                    JSON.stringify(await response_clone.json(), undefined, 4)
-                )
+                let details = '';
+                try {
+                    details = JSON.stringify(await response_for_report.json(), undefined, 4);
+                } catch (_) {
+                    details = await response.text().catch(() => '');
+                }
+                ErrorHandler.report(error, details);
                 return Promise.reject('API Failure');
             }
         }
@@ -480,6 +484,9 @@ class CanvasController {
             case 'algo-steinberg':
                 result = monoSteinberg(gray_data, w, h);
                 break;
+            case 'algo-atkinson':
+                result = monoAtkinson(gray_data, w, h);
+                break;
             case 'algo-halftone':
                 result = monoHalftone(gray_data, w, h);
                 break;
@@ -752,6 +759,7 @@ class Main {
         this.selectorMap = {};
         this.devices = [];
         this.connected = false;
+        this.connectPromise = null;
         // window.addEventListener('unload', () => this.exit());
         /** @type {HTMLIFrameElement} */
         let iframe = document.getElementById('frame');
@@ -773,6 +781,8 @@ class Main {
 
         Ev.put('#button-exit'     , 'click', () => this.exit(false), this);
         Ev.put('#button-print'    , 'click', this.print, this);
+        Ev.put('#button-feed'     , 'click', () => this.paperAction('/feed'), this);
+        Ev.put('#button-retract'  , 'click', () => this.paperAction('/retract'), this);
         Ev.put('#device-refresh'  , 'click', this.searchDevices, this);
         Ev.put('#button-exit'     , 'contextmenu', (event) => (event.preventDefault(), this.exit(true)), this);
         Ev.put('#set-accessibility'   , 'click', () => Dialog.alert('#accessibility'));
@@ -788,9 +798,12 @@ class Main {
         this.conf('#device-options', 'change', 'printer', 
             (value) => {
                 this.connected = false;
-                if (!value) return;
-                return callApi('/connect', { device: value }).then(
-                    () => this.connected = true,
+                if (!value) {
+                    this.connectPromise = null;
+                    return;
+                }
+                const promise = callApi('/connect', { device: value }).then(
+                    () => { this.connected = true; },
                     (err) => {
                         this.connected = false;
                         if (this.deviceOptions.options[0] && this.deviceOptions.options[0].value === '')
@@ -798,6 +811,8 @@ class Main {
                         return Promise.reject(err);
                     }
                 );
+                this.connectPromise = promise;
+                return promise;
             }
         );
         this.conf('[name="algo"]'  , 'change', 'mono_algorithm',
@@ -967,7 +982,7 @@ class Main {
         else
             ErrorHandler.report(
                 new Error('API Failure'),
-                JSON.stringify(await response.json(), undefined, 4)
+                JSON.stringify(error_details, undefined, 4)
             )
         return null;
     }
@@ -978,6 +993,7 @@ class Main {
         }, this.handleBluetoothProblem);
         this.devices = [];
         this.connected = false;
+        this.connectPromise = null;
         if (search_result === null) return 0;
         const devices = this.devices = search_result.devices;
         // for (const e of this.deviceOptions.children) e.remove();
@@ -1009,22 +1025,67 @@ class Main {
             Notice.note('multiple-devices-found-please-specify-one');
         return devices.length;
     }
-    async print() {
-        if (this.canvasController.imageUrl === null) return;
+    async ensureConnected() {
         await this.set(this.settings);
+        if (this.connectPromise) {
+            try {
+                await this.connectPromise;
+            } catch (_) {
+                return false;
+            }
+        }
         if (!this.connected) {
             const count = await this.searchDevices();
             if (count === 0) {
                 Notice.warn('no-available-devices-found');
-                return;
-            } else if (count === 1)
-                void 0;
-            else {
-                Notice.note('multiple-devices-found-please-specify-one')
+                return false;
+            } else if (count === 1) {
+                if (this.connectPromise) {
+                    try {
+                        await this.connectPromise;
+                    } catch (_) {
+                        return false;
+                    }
+                }
+                if (!this.connected) return false;
+            } else {
+                Notice.note('multiple-devices-found-please-specify-one');
                 Hider.show('print');
-                return;
+                return false;
             }
         }
+        return true;
+    }
+    async paperAction(path) {
+        if (!(await this.ensureConnected())) return;
+        Notice.wait('printing');
+        try {
+            const res = await callApi(path, { pixels: 128 }, async (response) => {
+                const response_for_bt = response.clone();
+                let error_data = await response.json();
+                if (/address.+not found|Not connected/.test(error_data.details) ||
+                        error_data.name === 'EOFError') {
+                    this.connected = false;
+                    if (await this.searchDevices()) return this.paperAction(path);
+                    Notice.error('please-check-if-the-printer-is-down');
+                    return null;
+                } else if (error_data.name === 'no-available-devices-found') {
+                    Notice.warn('no-available-devices-found');
+                    return null;
+                }
+                return this.handleBluetoothProblem(response_for_bt);
+            });
+            if (res !== null && res !== undefined) Notice.note('finished');
+        } catch (err) {
+            if (err !== 'API Failure') {
+                Notice.error('error-happened-please-check-error-message');
+                ErrorHandler.report(err instanceof Error ? err : new Error(String(err)), '');
+            }
+        }
+    }
+    async print() {
+        if (this.canvasController.imageUrl === null) return;
+        if (!(await this.ensureConnected())) return;
         Notice.wait('printing');
         await fetch('/print', {
             method: 'POST',

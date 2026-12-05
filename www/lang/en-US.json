@@ -165,5 +165,8 @@
     "there-are-multiple-devices-": "There are multiple devices:",
     "choose-which-one-0-": "Choose which one? [{0}]: ",
     "multiple-devices-found-please-specify-one": "Multiple devices found, please specify one",
-    "no-prompt-for-multiple-devices": "No prompt for multiple devices"
+    "no-prompt-for-multiple-devices": "No prompt for multiple devices",
+    "feed-paper": "Feed",
+    "retract-paper": "Retract",
+    "atkinson": "Atkinson"
 }
